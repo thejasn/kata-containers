@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/containerd/cgroups/v3"
 	"github.com/opencontainers/runtime-spec/specs-go"
@@ -48,6 +49,12 @@ const (
 	// exitKilledByScopeStop is the exit code the child uses to report it was
 	// killed by the scope's stop signal before Delete() returned.
 	exitKilledByScopeStop = 42
+
+	// scopeStopLinger is how long the child keeps running after Delete()
+	// returns, mirroring the rest of the shim's teardown. The real shim has
+	// no handler and dies when the stop signal lands anywhere in this
+	// window; lingering makes the same window observable in the test.
+	scopeStopLinger = 5 * time.Second
 )
 
 // scopeSelfKillChild is the child half of the test. It mirrors the shim's
@@ -63,27 +70,66 @@ func scopeSelfKillChild(markerDir, cgroupPath string) {
 	}()
 
 	resources := specs.LinuxResources{}
-	controller, err := NewSandboxResourceController(cgroupPath, &resources, true, false)
+	_, err := NewSandboxResourceController(cgroupPath, &resources, true, false)
 	if err != nil {
 		os.WriteFile(filepath.Join(markerDir, "create-error"), []byte(err.Error()), 0o600)
 		os.Exit(3)
 	}
 
-	// The scope now exists and this process is inside it, exactly like the
-	// shim after sandbox creation with sandbox_cgroup_only=true.
+	// The scope now exists; record whether this process actually landed
+	// inside it (PropPids should have moved us). The real shim does the
+	// rest of its teardown with a live process in the scope, so a process
+	// outside the scope would not reproduce the bug.
+	dumpSelfCgroup(markerDir, "cgroup-before")
 	os.WriteFile(filepath.Join(markerDir, "ready"), []byte{}, 0o600)
 
-	// The shim's teardown: delete the sandbox resource controller while we
-	// are still a member of its scope.
-	if err := controller.Delete(); err != nil {
-		os.WriteFile(filepath.Join(markerDir, "delete-error"), []byte(err.Error()), 0o600)
+	// The shim's teardown: Sandbox.resourceControllerDelete() does not call
+	// Delete() on the controller it got at creation time; it re-loads a
+	// fresh controller from the persisted cgroup path with
+	// sandboxCgroupOnly. Mirror that exactly, so the same
+	// LoadResourceController -> DeleteSystemd -> StopUnit path runs.
+	sandboxController, err := LoadResourceController(cgroupPath, true)
+	if err != nil {
+		os.WriteFile(filepath.Join(markerDir, "create-error"), []byte(err.Error()), 0o600)
+		os.Exit(3)
+	}
+
+	// Delete the sandbox resource controller while we are still a member
+	// of its scope.
+	deleteErr := sandboxController.Delete()
+	if deleteErr != nil {
+		os.WriteFile(filepath.Join(markerDir, "delete-error"), []byte(deleteErr.Error()), 0o600)
+	}
+
+	// The real shim keeps working after resourceControllerDelete()
+	// (hypervisor cleanup, share cleanup, persist dir removal). Linger for
+	// the teardown window so an asynchronous stop signal -- the way the
+	// shim is killed mid-delete -- is observed instead of racing past it
+	// at process exit.
+	select {
+	case <-sigCh:
+		os.WriteFile(filepath.Join(markerDir, "killed-by-scope-stop"), []byte{}, 0o600)
+		os.Exit(exitKilledByScopeStop)
+	case <-time.After(scopeStopLinger):
+	}
+
+	dumpSelfCgroup(markerDir, "cgroup-after")
+
+	// Fixed behaviour: Delete() returns without the scope stop killing us.
+	if deleteErr != nil {
 		os.WriteFile(filepath.Join(markerDir, "survived"), []byte{}, 0o600)
 		os.Exit(4)
 	}
-
-	// Fixed behaviour: Delete() returns without the scope stop killing us.
 	os.WriteFile(filepath.Join(markerDir, "survived"), []byte{}, 0o600)
 	os.Exit(0)
+}
+
+// dumpSelfCgroup records the caller's current cgroup so the test can verify
+// whether the process was actually placed in the sandbox scope.
+func dumpSelfCgroup(markerDir, name string) {
+	if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
+		os.WriteFile(filepath.Join(markerDir, name), data, 0o600)
+	}
 }
 
 func TestSandboxScopeStopKillsScopeMember(t *testing.T) {
@@ -136,8 +182,9 @@ func TestSandboxScopeStopKillsScopeMember(t *testing.T) {
 	}
 
 	// CURRENT behaviour (the bug): the child is killed by the scope's stop
-	// signal while blocked inside Delete(), i.e. exactly the way the shim
-	// dies mid-teardown with sandbox_cgroup_only=true.
+	// signal while blocked inside Delete() or lingering in its teardown
+	// window, i.e. exactly the way the shim dies mid-teardown with
+	// sandbox_cgroup_only=true.
 	assert.Equal(exitKilledByScopeStop, exitCode,
 		"BUG REPRODUCED (KATA-6656 / kata-containers#13982): the process that "+
 			"creates the sandbox scope is killed by its own scope's stop")
@@ -148,4 +195,15 @@ func TestSandboxScopeStopKillsScopeMember(t *testing.T) {
 
 	// A fix must flip the three assertions above: the child should survive
 	// Delete() (exit code 0, survived marker present, no kill marker).
+
+	// Diagnostics when the bug does not reproduce: show whether the child
+	// actually landed in the sandbox scope, since a process outside the
+	// scope is the main way this test can silently stop testing anything.
+	if exitCode != exitKilledByScopeStop {
+		for _, marker := range []string{"cgroup-before", "cgroup-after", "delete-error"} {
+			if data, err := os.ReadFile(filepath.Join(markerDir, marker)); err == nil && len(data) > 0 {
+				t.Logf("=== %s ===\n%s", marker, string(data))
+			}
+		}
+	}
 }
